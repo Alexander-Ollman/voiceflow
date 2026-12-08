@@ -2232,6 +2232,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// Always open the Settings window (which is the main UI anyway) and
     /// return true so macOS knows we handled the event.
+    private var pebbleWebhookServer: PebbleWebhookServer?
+
+    private func startPebbleWebhookServer() {
+        guard pebbleWebhookServer == nil else { return }
+        let server = PebbleWebhookServer { [weak self] payload in
+            DispatchQueue.main.async {
+                self?.processPebbleWebhook(payload)
+            }
+        }
+        server.start()
+        pebbleWebhookServer = server
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         openSettings()
         return true
@@ -2491,6 +2504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UpdateManager.shared.startAutomaticChecks()
         setupOverlay()
         setupAIResultPanel()
+        startPebbleWebhookServer()
 
         // Request notification permission
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -2683,6 +2697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !terminationInProgress else { return .terminateLater }
         terminationInProgress = true
         suspendHotkeys()
+        pebbleWebhookServer?.stop()
         cancelLiveFormat()
         if isRecording { _ = audioRecorder.stopRecording(); isRecording = false }
         Task { @MainActor in
@@ -4020,6 +4035,255 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             DictationDiagnostics.shared.captureFailed(error.localizedDescription)
             showAlert(title: "Recording Error", message: error.localizedDescription)
+        }
+    }
+
+    /// Processes an incoming Pebble Index 01 webhook payload through VoiceFlow's
+    /// full local dictation pipeline (decode -> boost -> STT -> LLM formatting ->
+    /// snippets -> spacing -> paste into currently focused input field).
+    @MainActor
+    private func processPebbleWebhook(_ payload: PebbleWebhookPayload) {
+        if isRecording {
+            NSLog("[PebbleWebhook] Skipping webhook payload while local mic recording is active")
+            return
+        }
+
+        showOverlay(state: .processing)
+
+        let frontmostApp = NSWorkspace.shared.frontmostApplication
+        let _ = frontmostApp.flatMap { AppProfileManager.shared.ensureProfile(for: $0) }
+        let appPrompt = AppProfileManager.shared.promptForApp(frontmostApp)
+        let frontApp = frontmostApp?.localizedName ?? "Unknown"
+        let inputFieldText = CursorContext.getTextBeforeCursor(maxLength: 500)
+        let vocabBlock = VocabularyContext.block(for: frontmostApp, inputFieldText: inputFieldText)
+        let baseContext = formattingLevel.systemPrompt + appPrompt + vocabBlock
+        let currentSpacingMode = spacingMode
+
+        let terminalBundleIds: Set<String> = [
+            "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+            "dev.warp.Warp-Stable", "io.alacritty", "com.github.wez.wezterm", "net.kovidgoyal.kitty",
+        ]
+        let isTerminal = terminalBundleIds.contains(frontmostApp?.bundleIdentifier ?? "")
+        let isMidSentence: Bool
+        if isTerminal {
+            let lastOutput = self.lastPastedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            isMidSentence = lastOutput.last != nil && !".?!".contains(String(lastOutput.last!))
+        } else if let inputText = inputFieldText, !inputText.isEmpty {
+            let lastChar = inputText.trimmingCharacters(in: .whitespacesAndNewlines).last
+            isMidSentence = lastChar != nil && !".?!".contains(String(lastChar!))
+        } else {
+            isMidSentence = false
+        }
+        let isEmptyField = inputFieldText == nil || (inputFieldText?.isEmpty ?? true)
+
+        Task {
+            // Decode compressed audio (e.g. Pebble M4A/AAC) off the main actor.
+            var decodedAudio: [Float]? = nil
+            if let audioData = payload.audioData, !audioData.isEmpty {
+                do {
+                    let rawSamples = try await Task.detached(priority: .userInitiated) {
+                        try PebbleAudioDecoder.decodeTo16kMonoFloat32(
+                            data: audioData,
+                            filename: payload.audioFilename,
+                            contentType: payload.audioContentType
+                        )
+                    }.value
+                    let gainResult = AudioGain.boostIfWhispered(rawSamples)
+                    decodedAudio = gainResult.samples
+                    NSLog("[PebbleWebhook] Decoded %d samples (%.2fs, boosted=%d)",
+                          gainResult.samples.count,
+                          Double(gainResult.samples.count) / 16000.0,
+                          gainResult.wasBoosted ? 1 : 0)
+                } catch {
+                    NSLog("[PebbleWebhook] Audio decode failed: %@", error.localizedDescription)
+                }
+            }
+
+            // Build formatting context (matches stopRecordingAndPaste).
+            var context = baseContext
+            if let inputText = inputFieldText, !inputText.isEmpty {
+                context += """
+
+                [INPUT CONTEXT]
+                Text already in the input field (before the cursor):
+                \(inputText)
+                You are CONTINUING from this text. Rules:
+                - Do NOT repeat or rewrite any of the existing text.
+                - If the existing text ends mid-sentence (no final . ? ! or newline), your output must seamlessly continue the sentence. Do NOT capitalize your first word (unless it is "I" or a proper noun). Do NOT add a period at the end unless the thought is truly complete.
+                - If the existing text ends with sentence-ending punctuation (. ? !) or a newline, start a new sentence with a capital letter.
+                - Your output should read as a natural continuation — as if the existing text and your output were written together.
+                """
+            }
+            if isMidSentence {
+                context += "\n[MID_SENTENCE_CONTINUATION]"
+            }
+            if isEmptyField {
+                context += """
+
+                [EMPTY_FIELD]
+                The input field is empty. This may be a form field (name, email, address, zip code, etc.).
+                Do NOT add a trailing period unless the user's speech clearly forms a complete sentence.
+                For short entries (names, single words, codes, numbers), output them WITHOUT trailing punctuation.
+                """
+            }
+            let correctionHint = CorrectionManager.shared.correctionContext(for: "")
+            if !correctionHint.isEmpty {
+                context += correctionHint
+            }
+
+            // Obtain raw transcript (and optionally formatted text for single-shot paths).
+            let rawTranscript: String
+            let preFormattedText: String?
+            let sttEngineId: String
+
+            if let audio = decodedAudio, !audio.isEmpty {
+                if useParakeet {
+                    rawTranscript = (await parakeetEngine.transcribe(audio: audio)) ?? (payload.transcription ?? "")
+                    preFormattedText = nil
+                    sttEngineId = "pebble-parakeet"
+                } else if voiceFlow.isAudioDirect {
+                    if let result = await voiceFlow.processAudioDirect(audio: audio) {
+                        rawTranscript = result.rawTranscript
+                        preFormattedText = result.formattedText
+                        sttEngineId = "pebble-audio-direct"
+                    } else {
+                        rawTranscript = payload.transcription ?? ""
+                        preFormattedText = nil
+                        sttEngineId = "pebble-fallback"
+                    }
+                } else if let result = await voiceFlow.process(audio: audio, context: context) {
+                    rawTranscript = result.rawTranscript
+                    preFormattedText = result.formattedText
+                    sttEngineId = "pebble-voiceflow"
+                } else {
+                    rawTranscript = payload.transcription ?? ""
+                    preFormattedText = nil
+                    sttEngineId = "pebble-fallback"
+                }
+            } else if let text = payload.transcription, !text.isEmpty {
+                rawTranscript = text
+                preFormattedText = nil
+                sttEngineId = "pebble-transcript"
+            } else {
+                await MainActor.run { self.hideOverlay() }
+                self.showNotification(title: "Pebble Webhook", body: "No speech or audio in webhook payload")
+                return
+            }
+
+            guard !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                await MainActor.run { self.hideOverlay() }
+                self.showNotification(title: "No Speech", body: "No speech was detected from Pebble")
+                return
+            }
+
+            let formattedText: String
+            if let alreadyFormatted = preFormattedText {
+                formattedText = alreadyFormatted
+            } else {
+                if await self.interceptRetroactiveCorrection(rawTranscript: rawTranscript, voiceFlow: voiceFlow) {
+                    await MainActor.run { self.hideOverlay() }
+                    return
+                }
+                if let redone = await self.interceptRedoReplacement(
+                    rawTranscript: rawTranscript, context: context, voiceFlow: voiceFlow
+                ) {
+                    self.lastPastedText = redone
+                    await MainActor.run { self.hideOverlay() }
+                    return
+                }
+
+                self.streamingFormattedText = ""
+                self.showOverlay(state: .formatting(""))
+                guard let llmOut = await voiceFlow.formatTextStreaming(
+                    rawTranscript, context: context,
+                    onToken: { [weak self] token in
+                        guard let self else { return }
+                        self.streamingFormattedText += token
+                        self.overlayState.state = .formatting(self.streamingFormattedText)
+                    }
+                ) else {
+                    await MainActor.run { self.hideOverlay() }
+                    self.showNotification(title: "Formatting Failed", body: voiceFlow.lastError ?? "Unknown error")
+                    return
+                }
+                formattedText = llmOut
+            }
+
+            var expandedText = SnippetManager.shared.expandSnippets(in: formattedText)
+            if isEmptyField {
+                let trimmed = expandedText.trimmingCharacters(in: .whitespaces)
+                let wordCount = trimmed.split(separator: " ").count
+                let hasInternalPeriod = trimmed.dropLast().contains(".")
+                if wordCount <= 8 && !hasInternalPeriod && trimmed.hasSuffix(".") {
+                    expandedText = String(trimmed.dropLast())
+                }
+            }
+            if isMidSentence && !expandedText.isEmpty {
+                let first = expandedText.first!
+                if first.isUppercase {
+                    let isStandaloneI = first == "I"
+                        && (expandedText.count == 1 || !expandedText.dropFirst().first!.isLetter)
+                    let isAcronym = expandedText.count >= 2
+                        && expandedText.dropFirst().first!.isUppercase
+                    if !isStandaloneI && !isAcronym {
+                        expandedText = expandedText.prefix(1).lowercased() + expandedText.dropFirst()
+                    }
+                }
+            }
+
+            var spacedText: String
+            if currentSpacingMode == .contextAware {
+                if let inputText = inputFieldText, !inputText.isEmpty {
+                    let lastChar = inputText.last!
+                    let isDash = lastChar == "\u{2014}" || lastChar == "\u{2013}" || lastChar == "-"
+                    if !lastChar.isWhitespace && !lastChar.isNewline && !isDash,
+                       let first = expandedText.first, first.isLetter || first.isNumber {
+                        spacedText = " " + expandedText
+                    } else {
+                        spacedText = expandedText
+                    }
+                } else {
+                    spacedText = expandedText
+                }
+            } else {
+                spacedText = currentSpacingMode.apply(to: expandedText)
+            }
+            if !spacedText.isEmpty && !spacedText.hasSuffix(" ") && !spacedText.hasSuffix("\n") {
+                switch currentSpacingMode {
+                case .contextAware:
+                    if inputFieldText == nil { spacedText += " " }
+                case .smart, .always, .trailing:
+                    spacedText += " "
+                }
+            }
+
+            let logEntry = TranscriptionEntry(
+                rawTranscript: rawTranscript,
+                formattedText: spacedText.trimmingCharacters(in: .whitespaces),
+                modelId: useParakeet ? parakeetEngine.modelId : sttEngineId,
+                sttEngine: sttEngineId,
+                transcriptionMs: 0,
+                llmMs: 0,
+                totalMs: 0,
+                targetApp: frontApp
+            )
+            TranscriptionLog.shared.append(logEntry)
+
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(spacedText, forType: .string)
+
+            await MainActor.run { self.hideOverlay() }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            await MainActor.run { self.simulatePaste() }
+
+            self.showNotification(
+                title: "Pasted (Pebble)",
+                body: String(spacedText.prefix(100)) + (spacedText.count > 100 ? "..." : "")
+            )
+            self.lastPastedText = spacedText
+            self.captureEditContext(for: spacedText)
+            self.recordPasteToShadowBuffer(spacedText)
         }
     }
 
