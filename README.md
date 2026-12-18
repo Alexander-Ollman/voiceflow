@@ -23,7 +23,7 @@
 
 - **Push-to-talk** &mdash; Hold `⌥ Space` to record, release to transcribe and paste
 - **100% local, Apple Silicon native** &mdash; Two on-device models, no cloud, no telemetry
-- **Parakeet TDT 0.6B v2** &mdash; NVIDIA's MLX-accelerated STT, ~1.7% WER on LibriSpeech test-clean (≈10× more accurate than the previous Moonshine default on conversational dictation)
+- **Multilingual dictation** &mdash; Cohere Nano runs on-device with automatic language detection across 14 languages.
 - **Bonsai-8B Q1_0** &mdash; PrismML's 1.125-bit quantized 8B language model for context-aware formatting, served by a local `llama-server` VoiceFlow auto-launches
 - **Personas** &mdash; Reusable LLM context fragments (Software Engineer, Professional Email, Casual Chat, Technical Writing) that get injected into the formatting prompt based on what app you're in
 - **Per-app + per-website context** &mdash; VoiceFlow auto-maps your installed apps to personas, and detects the active browser tab's URL to apply site-specific rules (`github.com` → Software Engineer, `mail.google.com` → Professional Email, etc.)
@@ -90,7 +90,7 @@ The LLM prompt is composed at dictation time:
 ### Requirements
 
 - **macOS 15.0** (Sequoia) or later — VoiceFlow uses Metal 3.2 compute features that require it
-- **Apple Silicon** (M1 or later) — Parakeet runs via MLX which is Apple-Silicon-only
+- **Apple Silicon** (M1 or later) — Cohere and Parakeet use MLX
 - **~2.5 GB** disk space for the two models
 
 ### Download (recommended)
@@ -108,7 +108,7 @@ See [Building from Source](#building-from-source) below — note you'll also nee
 
 1. **Launch VoiceFlow** &mdash; Look for the icon in your menu bar
 2. **Hold `⌥ Space`** &mdash; Start speaking
-3. **Release `⌥ Space`** &mdash; Text is transcribed by Parakeet, formatted by Bonsai with the right persona for your current app, and pasted at your cursor
+3. **Release `⌥ Space`** &mdash; VoiceFlow transcribes your speech with the selected model and pastes it at your cursor
 
 ### Hotkeys
 
@@ -178,16 +178,19 @@ VoiceFlow ships with two models. Both are downloaded by **Setup** in the onboard
 
 ### Speech-to-Text
 
-**Parakeet TDT 0.6B v2** &mdash; NVIDIA's FastConformer-TDT English ASR, ported to MLX by mlx-community.
+**Cohere Transcribe 2 Nano** is the default speech model. VoiceFlow downloads the
+approximately 0.9 GB of model weights at first launch and runs transcription
+on-device. Dictate in Arabic, Chinese (Mandarin), Dutch, English, French, German,
+Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, or Vietnamese.
 
-| Spec | Value |
-|------|-------|
-| Parameters | 600 M |
-| File size | ~1.2 GB (bf16) |
-| LibriSpeech test-clean WER | 1.69% |
-| Runtime | [parakeet-mlx](https://github.com/senstella/parakeet-mlx) (MLX, Apple Silicon) via a Python daemon |
-| HF repo | [`mlx-community/parakeet-tdt-0.6b-v2`](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v2) |
-| License | CC-BY-4.0 |
+Choose **Automatic** or a specific language in **Settings → Speech Recognition**,
+then quit and reopen VoiceFlow. Select a language for short dictations.
+Automatic and non-English dictation use Cohere’s cleanup and preserve the spoken
+language. Select English for VoiceFlow formatting and per-app personas.
+Cohere returns text when you release the dictation hotkey.
+
+**Parakeet TDT 0.6B v2** is available as an English alternative in the same
+picker. Choose it and reopen VoiceFlow to switch.
 
 ### LLM (formatting)
 
@@ -400,7 +403,7 @@ Day-to-day, you shouldn't need to edit this — the UI covers the common setting
 
 | Variable | Purpose |
 |----------|---------|
-| `VOICEFLOW_USE_PARAKEET=1` | Use Parakeet for STT (default in shipping builds) |
+| `VOICEFLOW_USE_PARAKEET=1` | Use the selected MLX speech model for dictation (default) |
 | `VOICEFLOW_LLM_BACKEND=openai_server` | Use the local llama-server for LLM |
 | `VOICEFLOW_LLM_SERVER_ENDPOINT=http://127.0.0.1:8080` | LLM server URL |
 | `VOICEFLOW_LLM_SERVER_MODEL=Bonsai-8B-Q1_0.gguf` | Model name to send in requests |

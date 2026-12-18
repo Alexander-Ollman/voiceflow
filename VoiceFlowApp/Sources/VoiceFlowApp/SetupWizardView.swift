@@ -441,8 +441,8 @@ struct ModelDownloadStepView: View {
                     icon: "waveform",
                     title: "Speech model",
                     detail: "Transcribes your voice on-device",
-                    size: "~1.2 GB",
-                    installed: setup.parakeetInstalled
+                    size: setup.speechModel == .cohere ? "~0.9 GB" : "~2.5 GB",
+                    installed: setup.speechInstalled
                 )
                 ModelRundownRow(
                     icon: "brain",
@@ -497,7 +497,7 @@ struct ModelDownloadStepView: View {
 
     private var isInProgress: Bool {
         switch setup.phase {
-        case .downloadingBonsai, .loadingParakeet: return true
+        case .downloadingBonsai, .loadingSpeech: return true
         default: return false
         }
     }

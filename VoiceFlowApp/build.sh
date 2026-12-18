@@ -61,6 +61,10 @@ echo "Step 0c: Building Parakeet daemon..."
 "$PROJECT_ROOT/scripts/build-parakeet-daemon.sh"
 PARAKEET_DAEMON_DIR="$BUILD_DIR/parakeet-cache/dist/parakeet-daemon"
 
+echo "Step 0d: Building Cohere daemon..."
+"$PROJECT_ROOT/scripts/build-cohere-daemon.sh"
+COHERE_DAEMON_DIR="$BUILD_DIR/cohere-cache/dist/cohere-daemon"
+
 # Step 1: Build Rust FFI library
 echo "Step 1: Building Rust FFI library..."
 cd "$PROJECT_ROOT"
@@ -125,6 +129,7 @@ cp -a "$LLAMA_SERVER_DIR/lib/"lib*.dylib "$APP_BUNDLE/Contents/Frameworks/"
 # refuses to sign the outer .app ("code object is not signed at all" pointing
 # at a .pyi sibling). Resources/ is treated as data and doesn't trigger that.
 cp -R "$PARAKEET_DAEMON_DIR" "$APP_BUNDLE/Contents/Resources/parakeet-daemon"
+cp -R "$COHERE_DAEMON_DIR" "$APP_BUNDLE/Contents/Resources/cohere-daemon"
 
 # Copy navbar icon asset from img/navbar/
 # White icon works for both light and dark menu bars
@@ -209,9 +214,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>CFBundleDisplayName</key>
     <string>VoiceFlow</string>
     <key>CFBundleVersion</key>
-    <string>3.0.2</string>
+    <string>3.1.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.0.2</string>
+    <string>3.1.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleSignature</key>
@@ -266,25 +271,19 @@ if security find-identity -v -p codesigning | grep -q "$SIGN_IDENTITY"; then
     done
     # Sign the llama-server helper executable
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/llama-server"
-    # Sign every Mach-O inside the PyInstaller'd Parakeet daemon. PyInstaller
-    # bundles ship hundreds of .so/.dylib files; each must be individually
-    # signed under Hardened Runtime before the .app can pass deep verify.
-    PARAKEET_BUNDLE="$APP_BUNDLE/Contents/Resources/parakeet-daemon"
-    while IFS= read -r -d '' mach_o; do
-        codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$mach_o" 2>/dev/null || true
-    done < <(find "$PARAKEET_BUNDLE" -type f \( -name "*.so" -o -name "*.dylib" \) -print0)
-    # Sign any other Mach-O executables inside the bundle (embedded Python interpreter, etc.)
-    while IFS= read -r -d '' f; do
-        if file "$f" 2>/dev/null | grep -q "Mach-O"; then
-            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$f" 2>/dev/null || true
-        fi
-    done < <(find "$PARAKEET_BUNDLE" -type f ! -name "*.so" ! -name "*.dylib" -perm +111 -print0)
-    # Sign the top-level Parakeet daemon binary last, with its own entitlements
-    # (allow-jit, disable-library-validation, etc — required by PyInstaller + MLX).
-    codesign --force --options runtime --timestamp \
-        --entitlements "$SCRIPT_DIR/Parakeet.entitlements" \
-        --sign "$SIGN_IDENTITY" \
-        "$PARAKEET_BUNDLE/parakeet-daemon"
+    # Both speech helpers contain native MLX libraries and embedded Python.
+    for daemon_name in parakeet-daemon cohere-daemon; do
+        daemon_bundle="$APP_BUNDLE/Contents/Resources/$daemon_name"
+        while IFS= read -r -d '' native_file; do
+            [ "$native_file" = "$daemon_bundle/$daemon_name" ] && continue
+            if [[ "$(file -b "$native_file")" == *Mach-O* ]]; then
+                codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$native_file"
+            fi
+        done < <(find "$daemon_bundle" -type f \( -name '*.so' -o -name '*.dylib' -o -perm +111 \) -print0)
+        codesign --force --options runtime --timestamp \
+            --entitlements "$SCRIPT_DIR/Parakeet.entitlements" \
+            --sign "$SIGN_IDENTITY" "$daemon_bundle/$daemon_name"
+    done
     # Sign the main app bundle
     codesign --force --options runtime --timestamp --entitlements "$SCRIPT_DIR/VoiceFlow.entitlements" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
     codesign --verify --deep --strict "$APP_BUNDLE"

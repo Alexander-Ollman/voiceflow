@@ -1,5 +1,11 @@
 # Release Notes
 
+## v3.1.0 — Multilingual on-device dictation
+
+- **Cohere Nano is the default speech model.** Dictate in any of 14 languages with automatic recognition, or select a spoken language in **Settings → Speech Recognition**. The first launch downloads about 0.9 GB of model weights.
+- **Dictation stays in the spoken language.** Automatic and non-English modes use Cohere’s cleanup. Select English to use VoiceFlow’s usual formatting, including per-app personas.
+- **Parakeet remains available.** Select it in Speech Recognition and reopen VoiceFlow to switch back. Cohere delivers the transcript on hotkey release.
+
 ## v3.0.2 — Correct version in the menu bar
 
 - Fixed: the menu bar and the Settings sidebar showed "VoiceFlow v2.0.0" instead of the installed version.

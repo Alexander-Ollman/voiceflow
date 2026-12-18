@@ -441,8 +441,8 @@ def cleanup():
             pass
 
 
-def main():
-    log.info(f"Starting Parakeet-MLX daemon (PID {os.getpid()})")
+def main(daemon_type=ParakeetDaemon):
+    log.info("Starting %s (PID %d)", daemon_type.__name__, os.getpid())
     write_pid_file()
 
     if os.path.exists(SOCKET_PATH):
@@ -451,7 +451,7 @@ def main():
         except OSError:
             pass
 
-    daemon = ParakeetDaemon()
+    daemon = daemon_type()
 
     def signal_handler(signum, _frame):
         log.info(f"Received signal {signum}, shutting down")

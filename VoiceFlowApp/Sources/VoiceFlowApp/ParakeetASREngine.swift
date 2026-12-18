@@ -1,8 +1,65 @@
 import Foundation
 
-/// Parakeet-MLX engine: spawns a Python daemon (parakeet_asr_daemon.py) and
-/// communicates over a Unix domain socket using the same length-prefixed JSON
-/// protocol as Qwen3ASREngine. Batch transcription only — no streaming partials.
+enum DictationSpeechModel: String {
+    case parakeet
+    case cohere
+
+    static let preferenceKey = "voiceflow.dictationSpeechModel"
+    static let languageKey = "voiceflow.cohereSpeechLanguage"
+    static let languages = [
+        ("auto", "Automatic"),
+        ("ar", "Arabic"), ("zh", "Chinese (Mandarin)"), ("nl", "Dutch"),
+        ("en", "English"), ("fr", "French"), ("de", "German"), ("el", "Greek"),
+        ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("pl", "Polish"),
+        ("pt", "Portuguese"), ("es", "Spanish"), ("vi", "Vietnamese"),
+    ]
+
+    static var selected: Self {
+        Self(rawValue: UserDefaults.standard.string(forKey: preferenceKey) ?? "") ?? .cohere
+    }
+
+    static var selectedLanguage: String {
+        let language = UserDefaults.standard.string(forKey: languageKey) ?? "auto"
+        return languages.contains { $0.0 == language } ? language : "auto"
+    }
+
+    var displayName: String { self == .cohere ? "Cohere Nano" : "Parakeet" }
+    var approximateBytes: Int64 { self == .cohere ? 920_000_000 : 2_500_000_000 }
+
+    var cachePath: URL {
+        let environment = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let hfHome = environment["HF_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? (environment["XDG_CACHE_HOME"].map { URL(fileURLWithPath: $0) }
+                ?? home.appendingPathComponent(".cache")).appendingPathComponent("huggingface")
+        let hub = environment["HF_HUB_CACHE"].map { URL(fileURLWithPath: $0) }
+            ?? hfHome.appendingPathComponent("hub")
+        return hub.appendingPathComponent("models--" + modelID.replacingOccurrences(of: "/", with: "--"))
+    }
+
+    var weightsCached: Bool {
+        let snapshots = cachePath.appendingPathComponent("snapshots")
+        if self == .cohere {
+            return FileManager.default.fileExists(atPath: snapshots
+                .appendingPathComponent("d99838e261282b5198596c33d7a106ca66230ff0/model.safetensors").path)
+        }
+        let versions = (try? FileManager.default.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil)) ?? []
+        return versions.contains {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("model.safetensors").path)
+        }
+    }
+
+    var modelID: String {
+        switch self {
+        case .parakeet: "mlx-community/parakeet-tdt-0.6b-v2"
+        case .cohere: "CohereLabs/cohere-transcribe-2.0-nano"
+        }
+    }
+
+    var engineID: String { "\(rawValue)-mlx" }
+}
+
+/// Manages the batch speech daemon over VoiceFlow's length-prefixed JSON socket.
 @MainActor
 final class ParakeetASREngine: ObservableObject {
     enum EngineState: Equatable {
@@ -13,8 +70,21 @@ final class ParakeetASREngine: ObservableObject {
         case error(String)
     }
 
+    static let shared = ParakeetASREngine(
+        backend: DictationSpeechModel.selected, language: DictationSpeechModel.selectedLanguage
+    )
+
     @Published var state: EngineState = .unloaded
-    @Published var modelId: String = "mlx-community/parakeet-tdt-0.6b-v2"
+    @Published var modelId: String
+    let backend: DictationSpeechModel
+    let language: String
+    var usesNativeCleanup: Bool { backend == .cohere && language != "en" }
+
+    init(backend: DictationSpeechModel = .parakeet, language: String = "auto") {
+        self.backend = backend
+        self.language = language
+        self.modelId = backend.modelID
+    }
 
     private static let daemonStartTimeout: TimeInterval = 10
     private static let daemonShutdownTimeout: TimeInterval = 2
@@ -28,9 +98,15 @@ final class ParakeetASREngine: ObservableObject {
 
     func loadModel(modelId: String? = nil) async {
         guard !stopping else { return }
+        let target = modelId ?? self.modelId
+        while state == .starting || state == .loadingModel {
+            do { try await Task.sleep(nanoseconds: 200_000_000) }
+            catch { return }
+        }
+        guard !stopping else { return }
+        if state == .ready, self.modelId == target { return }
         let attempt = UUID()
         lifecycleID = attempt
-        let target = modelId ?? self.modelId
         state = .starting
         do {
             try await ensureDaemonRunning(attempt: attempt)
@@ -57,7 +133,7 @@ final class ParakeetASREngine: ObservableObject {
     func transcribe(audio: [Float]) async -> String? {
         guard case .ready = state else {
             DictationDiagnostics.shared.failedSpeech("Speech service is not ready: \(state). Use Restart speech service or open Logs.")
-            NSLog("[Parakeet] transcribe called but state is \(state)")
+            NSLog("[Speech] transcribe called but state is \(state)")
             return nil
         }
         DictationDiagnostics.shared.transcribing()
@@ -68,16 +144,17 @@ final class ParakeetASREngine: ObservableObject {
         let attempt = lifecycleID
         do {
             let wav = encodeAsWAV(audio: audio, sampleRate: 16000)
-            let response = try await sendCommand([
+            var command = [
                 "command": "transcribe",
                 "audio": wav.base64EncodedString(),
-            ])
+            ]
+            if backend == .cohere { command["language"] = language }
+            let response = try await sendCommand(command)
             guard lifecycleID == attempt, !stopping else { return nil }
             if (response["status"] as? String) == "ok",
                let text = response["text"] as? String {
                 if let elapsed = response["elapsed_ms"] as? Int {
-                    NSLog("[Parakeet] Transcribed in %dms: %@", elapsed,
-                          String(text.prefix(80)))
+                    NSLog("[Speech] %@ transcribed in %dms", backend.engineID, elapsed)
                 }
                 DictationDiagnostics.shared.recognized(text)
                 return text
@@ -168,9 +245,10 @@ final class ParakeetASREngine: ObservableObject {
         ]) { _, new in new }
 
         if let bundledDaemon = findBundledDaemon() {
-            NSLog("[Parakeet] Spawning bundled daemon: %@", bundledDaemon)
+            NSLog("[Speech] Spawning bundled daemon: %@", bundledDaemon)
             process.executableURL = URL(fileURLWithPath: bundledDaemon)
         } else {
+            guard backend == .parakeet else { throw ParakeetASRError.cohereRuntimeMissing }
             let pythonPath = findPython()
             let scriptPath = try findDaemonScript()
             NSLog("[Parakeet] Spawning daemon (dev fallback): %@ %@", pythonPath, scriptPath)
@@ -205,8 +283,9 @@ final class ParakeetASREngine: ObservableObject {
     /// nested directories as unsigned sub-bundles. See build.sh for context.
     /// Returns the path if present and executable, nil otherwise.
     private func findBundledDaemon() -> String? {
+        let name = "\(backend.rawValue)-daemon"
         let path = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Resources/parakeet-daemon/parakeet-daemon")
+            .appendingPathComponent("Contents/Resources/\(name)/\(name)")
             .path
         return FileManager.default.isExecutableFile(atPath: path) ? path : nil
     }
@@ -227,17 +306,15 @@ final class ParakeetASREngine: ObservableObject {
         return "/usr/bin/env"
     }
 
-    private func findDaemonScript() throws -> String {
-        if let bundlePath = Bundle.main.path(
-            forResource: "parakeet_asr_daemon", ofType: "py"
-        ) {
+    private func findDaemonScript(named name: String = "parakeet_asr_daemon") throws -> String {
+        if let bundlePath = Bundle.main.path(forResource: name, ofType: "py") {
             return bundlePath
         }
         let executableDir = Bundle.main.executableURL?
             .deletingLastPathComponent().path ?? ""
         let devPaths = [
-            executableDir + "/../../../scripts/parakeet_asr_daemon.py",
-            executableDir + "/../../../../scripts/parakeet_asr_daemon.py",
+            executableDir + "/../../../scripts/\(name).py",
+            executableDir + "/../../../../scripts/\(name).py",
         ]
         for path in devPaths {
             let resolved = (path as NSString).standardizingPath
@@ -246,11 +323,11 @@ final class ParakeetASREngine: ObservableObject {
             }
         }
         let home = NSHomeDirectory()
-        let repoPath = "\(home)/voiceflow/scripts/parakeet_asr_daemon.py"
+        let repoPath = "\(home)/voiceflow/scripts/\(name).py"
         if FileManager.default.fileExists(atPath: repoPath) {
             return repoPath
         }
-        throw ParakeetASRError.daemonScriptNotFound
+        throw ParakeetASRError.daemonScriptNotFound(name)
     }
 
     // MARK: - Unix socket IPC
@@ -281,7 +358,7 @@ final class ParakeetASREngine: ObservableObject {
         defer { close(fd) }
 
         let commandName = command["command"] as? String ?? ""
-        let seconds = commandName == "preload" ? 300 : (commandName == "transcribe" ? 30 : 1)
+        let seconds = commandName == "preload" ? 3600 : (commandName == "transcribe" ? 30 : 1)
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)
         var noSignal: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
@@ -412,15 +489,18 @@ private enum ParakeetDaemonConstants {
 
 enum ParakeetASRError: LocalizedError {
     case daemonStartTimeout
-    case daemonScriptNotFound
+    case daemonScriptNotFound(String)
+    case cohereRuntimeMissing
     case socketError(String)
 
     var errorDescription: String? {
         switch self {
         case .daemonStartTimeout:
-            return "Parakeet daemon failed to start within timeout"
-        case .daemonScriptNotFound:
-            return "parakeet_asr_daemon.py not found"
+            return "Speech daemon failed to start within timeout"
+        case .daemonScriptNotFound(let name):
+            return "\(name).py not found"
+        case .cohereRuntimeMissing:
+            return "The bundled Cohere runtime is missing. Reinstall VoiceFlow or select Parakeet in Settings and reopen."
         case .socketError(let msg):
             return "Parakeet socket error: \(msg)"
         }

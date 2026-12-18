@@ -1464,6 +1464,23 @@ enum SpacingMode: String, CaseIterable {
         }
     }
 
+    /// Preserve native punctuation and avoid inserting spaces at CJK boundaries.
+    func applyToNativeTranscript(_ text: String, after input: String?) -> String {
+        guard let first = text.first, let last = text.last else { return text }
+        let noSpaceScript = #"[\p{Han}\p{Hiragana}\p{Katakana}、。！？]"#
+        func joinsWithoutSpace(_ character: Character) -> Bool {
+            String(character).range(of: noSpaceScript, options: .regularExpression) != nil
+        }
+
+        guard self == .contextAware else { return apply(to: text) }
+        guard let input else { return joinsWithoutSpace(last) ? text : text + " " }
+        guard let previous = input.last,
+              !previous.isWhitespace, !"-–—".contains(previous),
+              !joinsWithoutSpace(previous), !joinsWithoutSpace(first),
+              first.isLetter || first.isNumber else { return text }
+        return " " + text
+    }
+
     /// Apply spacing to the transcribed text
     func apply(to text: String) -> String {
         switch self {
@@ -2079,7 +2096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Parakeet-MLX engine (default STT). Replaces Moonshine on the recording-release
     // path. Opt-out via VOICEFLOW_USE_PARAKEET=0 for devs comparing against the
     // legacy Moonshine/Qwen3-ASR stack.
-    var parakeetEngine = ParakeetASREngine()
+    let parakeetEngine = ParakeetASREngine.shared
     var useParakeet: Bool {
         ProcessInfo.processInfo.environment["VOICEFLOW_USE_PARAKEET"] != "0"
     }
@@ -2568,11 +2585,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Auto-load Parakeet-MLX if selected (batch STT, replaces Moonshine + built-in STT)
         if useParakeet {
             voiceFlow.unloadStt()
-            NSLog("[VoiceFlow] STT engine unloaded (Parakeet replaces it)")
+            let speechModel = parakeetEngine.backend
+            if !speechModel.weightsCached {
+                showNotification(title: "Downloading \(speechModel.displayName)",
+                                 body: "Dictation will be ready once the local speech model finishes downloading.")
+            }
             Task { @MainActor in
                 await parakeetEngine.loadModel()
                 if case .ready = parakeetEngine.state {
-                    NSLog("[VoiceFlow] Parakeet model ready: %@", parakeetEngine.modelId)
+                    NSLog("[VoiceFlow] Speech model ready: %@", parakeetEngine.modelId)
                     // Chase the load with a throwaway inference. Loading the
                     // model into the daemon puts weights in RAM but DOESN'T
                     // JIT the Metal kernels or warm the GPU context — that
@@ -2582,7 +2603,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // p50 we measure thereafter.
                     await self.preWarmParakeet()
                 } else {
-                    NSLog("[VoiceFlow] Parakeet load state: %@", String(describing: parakeetEngine.state))
+                    NSLog("[VoiceFlow] Speech model load state: %@", String(describing: parakeetEngine.state))
+                    if case .error(let message) = parakeetEngine.state {
+                        showNotification(title: "Speech model unavailable", body: message)
+                    }
                 }
             }
         }
@@ -3877,6 +3901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             //     stream_* protocol; final transcript still uses batch transcribe.
             //   - !useParakeet: legacy Moonshine streaming engine.
             let parakeetStreamingReady = useParakeet
+                && parakeetEngine.backend == .parakeet
                 && streamingEnabled
                 && parakeetEngine.state == .ready
                 && !voiceFlow.isAudioDirect
@@ -4349,7 +4374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             Task {
-                NSLog("[VoiceFlow] Parakeet: transcribing %d samples", audio.count)
+                NSLog("[VoiceFlow] %@ transcribing %d samples", parakeetEngine.backend.engineID, audio.count)
                 guard let rawTranscript = await parakeetEngine.transcribe(audio: audio),
                       !rawTranscript.isEmpty else {
                     await MainActor.run { hideOverlay() }
@@ -4361,109 +4386,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
 
-                var context = baseContext
-                if let inputText = inputFieldText, !inputText.isEmpty {
-                    context += """
+                var spacedText: String
+                if parakeetEngine.usesNativeCleanup {
+                    spacedText = currentSpacingMode.applyToNativeTranscript(rawTranscript, after: inputFieldText)
+                } else {
+                    var context = baseContext
+                    if let inputText = inputFieldText, !inputText.isEmpty {
+                        context += """
 
-                    [INPUT CONTEXT]
-                    Text already in the input field (before the cursor):
-                    \(inputText)
-                    You are CONTINUING from this text. Rules:
-                    - Do NOT repeat or rewrite any of the existing text.
-                    - If the existing text ends mid-sentence (no final . ? ! or newline), your output must seamlessly continue the sentence. Do NOT capitalize your first word (unless it is "I" or a proper noun). Do NOT add a period at the end unless the thought is truly complete.
-                    - If the existing text ends with sentence-ending punctuation (. ? !) or a newline, start a new sentence with a capital letter.
-                    - Your output should read as a natural continuation — as if the existing text and your output were written together.
-                    """
-                }
-                if isMidSentence {
-                    context += "\n[MID_SENTENCE_CONTINUATION]"
-                }
-                let isEmptyField = inputFieldText == nil || (inputFieldText?.isEmpty ?? true)
-                if isEmptyField {
-                    context += """
-
-                    [EMPTY_FIELD]
-                    The input field is empty. This may be a form field (name, email, address, zip code, etc.).
-                    Do NOT add a trailing period unless the user's speech clearly forms a complete sentence.
-                    For short entries (names, single words, codes, numbers), output them WITHOUT trailing punctuation.
-                    """
-                }
-                let correctionHint = CorrectionManager.shared.correctionContext(for: "")
-                if !correctionHint.isEmpty {
-                    context += correctionHint
-                }
-
-                // Repeat-to-replace: if Bonsai judges this utterance a redo of
-                // the previous dictated output, replace it in place and skip the
-                // normal append. Only fires when a recent insertion is still in
-                // the field (otherwise it's a no-op and we format as usual).
-                if let redone = await self.interceptRedoReplacement(
-                    rawTranscript: rawTranscript, context: context, voiceFlow: voiceFlow
-                ) {
-                    self.lastPastedText = redone
-                    await MainActor.run { self.hideOverlay() }
-                    return
-                }
-
-                NSLog("[VoiceFlow] Parakeet → LLM: formatting %d-char transcript", rawTranscript.count)
-                NSLog("[VoiceFlow] LLM input: %@", rawTranscript)
-                guard let formattedText = await voiceFlow.formatTextStreaming(
-                    rawTranscript, context: context,
-                    onToken: { _ in }
-                ) else {
-                    await MainActor.run { hideOverlay() }
-                    showNotification(
-                        title: "Formatting Failed",
-                        body: voiceFlow.lastError ?? "Unknown error"
-                    )
-                    return
-                }
-                NSLog("[VoiceFlow] LLM output: %@", formattedText)
-
-                var expandedText = SnippetManager.shared.expandSnippets(in: formattedText)
-                if isEmptyField {
-                    let trimmed = expandedText.trimmingCharacters(in: .whitespaces)
-                    let wordCount = trimmed.split(separator: " ").count
-                    let hasInternalPeriod = trimmed.dropLast().contains(".")
-                    if wordCount <= 8 && !hasInternalPeriod && trimmed.hasSuffix(".") {
-                        expandedText = String(trimmed.dropLast())
+                        [INPUT CONTEXT]
+                        Text already in the input field (before the cursor):
+                        \(inputText)
+                        You are CONTINUING from this text. Rules:
+                        - Do NOT repeat or rewrite any of the existing text.
+                        - If the existing text ends mid-sentence (no final . ? ! or newline), your output must seamlessly continue the sentence. Do NOT capitalize your first word (unless it is "I" or a proper noun). Do NOT add a period at the end unless the thought is truly complete.
+                        - If the existing text ends with sentence-ending punctuation (. ? !) or a newline, start a new sentence with a capital letter.
+                        - Your output should read as a natural continuation — as if the existing text and your output were written together.
+                        """
                     }
-                }
-                if isMidSentence && !expandedText.isEmpty {
-                    let first = expandedText.first!
-                    if first.isUppercase {
-                        let isStandaloneI = first == "I"
-                            && (expandedText.count == 1 || !expandedText.dropFirst().first!.isLetter)
-                        let isAcronym = expandedText.count >= 2
-                            && expandedText.dropFirst().first!.isUppercase
-                        if !isStandaloneI && !isAcronym {
-                            expandedText = expandedText.prefix(1).lowercased() + expandedText.dropFirst()
+                    if isMidSentence {
+                        context += "\n[MID_SENTENCE_CONTINUATION]"
+                    }
+                    let isEmptyField = inputFieldText == nil || (inputFieldText?.isEmpty ?? true)
+                    if isEmptyField {
+                        context += """
+
+                        [EMPTY_FIELD]
+                        The input field is empty. This may be a form field (name, email, address, zip code, etc.).
+                        Do NOT add a trailing period unless the user's speech clearly forms a complete sentence.
+                        For short entries (names, single words, codes, numbers), output them WITHOUT trailing punctuation.
+                        """
+                    }
+                    let correctionHint = CorrectionManager.shared.correctionContext(for: "")
+                    if !correctionHint.isEmpty {
+                        context += correctionHint
+                    }
+
+                    // Repeat-to-replace: if Bonsai judges this utterance a redo of
+                    // the previous dictated output, replace it in place and skip the
+                    // normal append. Only fires when a recent insertion is still in
+                    // the field (otherwise it's a no-op and we format as usual).
+                    if let redone = await self.interceptRedoReplacement(
+                        rawTranscript: rawTranscript, context: context, voiceFlow: voiceFlow
+                    ) {
+                        self.lastPastedText = redone
+                        await MainActor.run { self.hideOverlay() }
+                        return
+                    }
+
+                    NSLog("[VoiceFlow] Parakeet → LLM: formatting %d-char transcript", rawTranscript.count)
+                    NSLog("[VoiceFlow] LLM input: %@", rawTranscript)
+                    guard let formattedText = await voiceFlow.formatTextStreaming(
+                        rawTranscript, context: context,
+                        onToken: { _ in }
+                    ) else {
+                        await MainActor.run { hideOverlay() }
+                        showNotification(
+                            title: "Formatting Failed",
+                            body: voiceFlow.lastError ?? "Unknown error"
+                        )
+                        return
+                    }
+                    NSLog("[VoiceFlow] LLM output: %@", formattedText)
+
+                    var expandedText = SnippetManager.shared.expandSnippets(in: formattedText)
+                    if isEmptyField {
+                        let trimmed = expandedText.trimmingCharacters(in: .whitespaces)
+                        let wordCount = trimmed.split(separator: " ").count
+                        let hasInternalPeriod = trimmed.dropLast().contains(".")
+                        if wordCount <= 8 && !hasInternalPeriod && trimmed.hasSuffix(".") {
+                            expandedText = String(trimmed.dropLast())
                         }
                     }
-                }
-                var spacedText: String
-                if currentSpacingMode == .contextAware {
-                    if let inputText = inputFieldText, !inputText.isEmpty {
-                        let lastChar = inputText.last!
-                        let isDash = lastChar == "\u{2014}" || lastChar == "\u{2013}" || lastChar == "-"
-                        if !lastChar.isWhitespace && !lastChar.isNewline && !isDash,
-                           let first = expandedText.first, first.isLetter || first.isNumber {
-                            spacedText = " " + expandedText
+                    if isMidSentence && !expandedText.isEmpty {
+                        let first = expandedText.first!
+                        if first.isUppercase {
+                            let isStandaloneI = first == "I"
+                                && (expandedText.count == 1 || !expandedText.dropFirst().first!.isLetter)
+                            let isAcronym = expandedText.count >= 2
+                                && expandedText.dropFirst().first!.isUppercase
+                            if !isStandaloneI && !isAcronym {
+                                expandedText = expandedText.prefix(1).lowercased() + expandedText.dropFirst()
+                            }
+                        }
+                    }
+                    if currentSpacingMode == .contextAware {
+                        if let inputText = inputFieldText, !inputText.isEmpty {
+                            let lastChar = inputText.last!
+                            let isDash = lastChar == "\u{2014}" || lastChar == "\u{2013}" || lastChar == "-"
+                            if !lastChar.isWhitespace && !lastChar.isNewline && !isDash,
+                               let first = expandedText.first, first.isLetter || first.isNumber {
+                                spacedText = " " + expandedText
+                            } else {
+                                spacedText = expandedText
+                            }
                         } else {
                             spacedText = expandedText
                         }
                     } else {
-                        spacedText = expandedText
+                        spacedText = currentSpacingMode.apply(to: expandedText)
                     }
-                } else {
-                    spacedText = currentSpacingMode.apply(to: expandedText)
-                }
-                if !spacedText.isEmpty && !spacedText.hasSuffix(" ") && !spacedText.hasSuffix("\n") {
-                    switch currentSpacingMode {
-                    case .contextAware:
-                        if inputFieldText == nil { spacedText += " " }
-                    case .smart, .always, .trailing:
-                        spacedText += " "
+                    if !spacedText.isEmpty && !spacedText.hasSuffix(" ") && !spacedText.hasSuffix("\n") {
+                        switch currentSpacingMode {
+                        case .contextAware:
+                            if inputFieldText == nil { spacedText += " " }
+                        case .smart, .always, .trailing:
+                            spacedText += " "
+                        }
                     }
                 }
 
@@ -4471,7 +4500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     rawTranscript: rawTranscript,
                     formattedText: spacedText.trimmingCharacters(in: .whitespaces),
                     modelId: parakeetEngine.modelId,
-                    sttEngine: "parakeet-mlx",
+                    sttEngine: parakeetEngine.backend.engineID,
                     transcriptionMs: 0,
                     llmMs: 0,
                     totalMs: 0,
@@ -7750,6 +7779,10 @@ struct GeneralSettingsView: View {
                     .toggleStyle(VFSwitchRowStyle())
                 }
 
+                cardSection(title: "Speech Recognition", icon: "waveform") {
+                    DictationSpeechSettings()
+                }
+
                 cardSection(title: "Startup", icon: "power") {
                     Toggle("Show VoiceFlow in Dock and app switcher", isOn: $alwaysShowInDock)
                         .toggleStyle(VFSwitchRowStyle())
@@ -9689,10 +9722,10 @@ struct ModelSettingsView: View {
                     ModelStatusRow(
                         icon: "waveform",
                         title: "Speech model",
-                        subtitle: "Transcribes your voice on-device",
-                        size: fileSizeText(SetupHelper.parakeetCachePath, fallback: "~1.2 GB"),
-                        installed: setup.parakeetInstalled,
-                        location: SetupHelper.parakeetCachePath.path
+                        subtitle: setup.speechModel.displayName,
+                        size: fileSizeText(setup.speechModel.cachePath, fallback: setup.speechModel == .cohere ? "~0.9 GB" : "~2.5 GB"),
+                        installed: setup.speechInstalled,
+                        location: setup.speechModel.cachePath.path
                     )
                     Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
                     ModelStatusRow(
@@ -9784,7 +9817,7 @@ struct ModelSettingsView: View {
 
     private var isInProgress: Bool {
         switch setup.phase {
-        case .downloadingBonsai, .loadingParakeet: return true
+        case .downloadingBonsai, .loadingSpeech: return true
         default: return false
         }
     }
