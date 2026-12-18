@@ -37,13 +37,8 @@ private final class DownloadRateTracker {
     }
 }
 
-/// Downloads and verifies the two models VoiceFlow ships with: Parakeet TDT 0.6B v2
-/// (STT) and Bonsai-8B Q1_0 (LLM). Centralizes the install logic so both the
-/// onboarding wizard and the Models settings page can share the same code path.
-///
-/// Parakeet is downloaded by the Python daemon on first `load_model` call (via
-/// parakeet-mlx → Hugging Face Hub). Bonsai is a single GGUF file we fetch
-/// directly via URLSession into the VoiceFlow models directory.
+/// Downloads the selected speech model through the bundled helper and Bonsai
+/// through URLSession. Onboarding and Models settings share this setup flow.
 /// SetupHelper is intentionally not @MainActor: SwiftUI views' implicit init runs
 /// off the main actor in Swift 6, and an `@StateObject` that constructs a MainActor
 /// type from there triggers actor-isolation runtime warnings (which on macOS can
@@ -54,9 +49,9 @@ final class SetupHelper: ObservableObject {
     enum Phase: Equatable {
         case idle
         case downloadingBonsai(bytesDone: Int64, bytesTotal: Int64)
-        /// Parakeet doesn't expose download progress directly — we poll the HF
+        /// The speech helper doesn't expose download progress directly — we poll the HF
         /// cache directory on disk and report observed size vs. an estimate.
-        case loadingParakeet(bytesDone: Int64, bytesTotal: Int64)
+        case loadingSpeech(bytesDone: Int64, bytesTotal: Int64)
         case complete
         case failed(String)
     }
@@ -64,18 +59,18 @@ final class SetupHelper: ObservableObject {
     @Published var phase: Phase = .idle {
         didSet {
             // Reset rate samples when entering a fresh download flow (idle/failed
-            // /complete → downloading). Don't reset on Bonsai→Parakeet transition:
+            // /complete → downloading). Don't reset on Bonsai→speech transition:
             // both downloads are HF-bound so the recent rate carries over and
             // the ETA stays smooth across the handoff.
             let wasInDownload: Bool = {
                 switch oldValue {
-                case .downloadingBonsai, .loadingParakeet: return true
+                case .downloadingBonsai, .loadingSpeech: return true
                 default: return false
                 }
             }()
             let nowInDownload: Bool = {
                 switch phase {
-                case .downloadingBonsai, .loadingParakeet: return true
+                case .downloadingBonsai, .loadingSpeech: return true
                 default: return false
                 }
             }()
@@ -88,7 +83,7 @@ final class SetupHelper: ObservableObject {
             switch phase {
             case .downloadingBonsai(let done, _):
                 rateTracker.record(totalBytesDone: done)
-            case .loadingParakeet(let done, _):
+            case .loadingSpeech(let done, _):
                 rateTracker.record(totalBytesDone: Self.bonsaiApproxBytes + done)
             default:
                 break
@@ -98,22 +93,13 @@ final class SetupHelper: ObservableObject {
 
     // Public switches — true once the corresponding artifact is on disk/loaded.
     @Published var bonsaiInstalled: Bool = false
-    @Published var parakeetInstalled: Bool = false
+    @Published var speechInstalled: Bool = false
 
-    private var parakeetEngine: ParakeetASREngine?
     private var bonsaiDownloadTask: URLSessionDownloadTask?
     private let rateTracker = DownloadRateTracker()
 
     init() {
         refreshInstallState()
-    }
-
-    @MainActor
-    private func ensureParakeetEngine() -> ParakeetASREngine {
-        if let e = parakeetEngine { return e }
-        let e = ParakeetASREngine()
-        parakeetEngine = e
-        return e
     }
 
     // MARK: - Paths
@@ -122,9 +108,8 @@ final class SetupHelper: ObservableObject {
     static let bonsaiURL = URL(string: "https://huggingface.co/prism-ml/Bonsai-8B-gguf/resolve/main/Bonsai-8B-Q1_0.gguf")!
     /// Approximate size used purely for the UI rundown.
     static let bonsaiApproxBytes: Int64 = 1_152_000_000  // ~1.1 GB
-    /// Approximate Parakeet bf16 weight size on Hugging Face cache.
-    static let parakeetApproxBytes: Int64 = 1_200_000_000  // ~1.2 GB
-    static var totalApproxBytes: Int64 { bonsaiApproxBytes + parakeetApproxBytes }
+    let speechModel = DictationSpeechModel.selected
+    var totalApproxBytes: Int64 { Self.bonsaiApproxBytes + speechModel.approximateBytes }
 
     static var modelsDirectory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -137,26 +122,20 @@ final class SetupHelper: ObservableObject {
         modelsDirectory.appendingPathComponent(bonsaiFilename)
     }
 
-    static var parakeetCachePath: URL {
-        // Hugging Face hub default cache — parakeet-mlx uses this layout.
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2")
-    }
-
     // MARK: - State refresh
 
     func refreshInstallState() {
         bonsaiInstalled = FileManager.default.fileExists(atPath: Self.bonsaiPath.path)
-        parakeetInstalled = FileManager.default.fileExists(atPath: Self.parakeetCachePath.path)
+        speechInstalled = speechModel.weightsCached
     }
 
     var isFullyInstalled: Bool {
-        bonsaiInstalled && parakeetInstalled
+        bonsaiInstalled && speechInstalled
     }
 
     // MARK: - Setup driver
 
-    /// Run the complete install: Bonsai GGUF download, then Parakeet model load.
+    /// Run the complete install: Bonsai GGUF download, then speech model load.
     /// Idempotent — skips steps that already have artifacts present.
     @MainActor
     func runSetup() async {
@@ -172,7 +151,7 @@ final class SetupHelper: ObservableObject {
             if !bonsaiInstalled {
                 try await downloadBonsai()
             }
-            await loadParakeet()
+            try await loadSpeechModel()
             refreshInstallState()
             phase = .complete
         } catch {
@@ -227,25 +206,26 @@ final class SetupHelper: ObservableObject {
         bonsaiInstalled = true
     }
 
-    // MARK: - Parakeet load (downloads via parakeet-mlx if cache miss)
+    // MARK: - Speech model load
 
     @MainActor
-    private func loadParakeet() async {
-        phase = .loadingParakeet(bytesDone: 0, bytesTotal: Self.parakeetApproxBytes)
-        let engine = ensureParakeetEngine()
+    private func loadSpeechModel() async throws {
+        phase = .loadingSpeech(bytesDone: 0, bytesTotal: speechModel.approximateBytes)
+        let engine = ParakeetASREngine.shared
+        let speechModel = engine.backend
 
-        // Poll the HF cache directory while parakeet-mlx downloads weights.
+        // Poll the HF cache directory while the speech helper downloads weights.
         // Cancellation: we set this token to true when load completes.
         let pollDone = ParakeetPollFlag()
         Task.detached { [weak self] in
             while !pollDone.done {
-                let bytes = SetupHelper.directorySize(SetupHelper.parakeetCachePath)
+                let bytes = SetupHelper.directorySize(speechModel.cachePath)
                 await MainActor.run { [weak self] in
                     guard let self = self else { return }
-                    if case .loadingParakeet = self.phase {
-                        self.phase = .loadingParakeet(
+                    if case .loadingSpeech = self.phase {
+                        self.phase = .loadingSpeech(
                             bytesDone: bytes,
-                            bytesTotal: max(bytes, Self.parakeetApproxBytes)
+                            bytesTotal: max(bytes, speechModel.approximateBytes)
                         )
                     }
                 }
@@ -256,8 +236,13 @@ final class SetupHelper: ObservableObject {
         await engine.loadModel()
         pollDone.done = true
 
-        if case .ready = engine.state {
-            parakeetInstalled = true
+        switch engine.state {
+        case .ready:
+            speechInstalled = true
+        case .error(let message):
+            throw ParakeetASRError.socketError(message)
+        default:
+            throw CancellationError()
         }
     }
 
@@ -284,7 +269,7 @@ final class SetupHelper: ObservableObject {
         case .downloadingBonsai(let done, let total):
             guard total > 0 else { return nil }
             return Double(done) / Double(total) * 0.5  // Bonsai is the first half
-        case .loadingParakeet(let done, let total):
+        case .loadingSpeech(let done, let total):
             guard total > 0 else { return 0.5 }
             return 0.5 + Double(done) / Double(total) * 0.5
         case .complete:
@@ -300,8 +285,8 @@ final class SetupHelper: ObservableObject {
             return ""
         case .downloadingBonsai(let done, _):
             return downloadLabel(globalDone: done)
-        case .loadingParakeet(let done, _):
-            // Parakeet's HF cache directory is empty at the moment of the
+        case .loadingSpeech(let done, _):
+            // The speech model’s HF cache directory is empty at the moment of the
             // call until the daemon actually starts pulling bytes (~1s).
             // During that window show a preparing label so the user doesn't
             // see "0%" hang.
@@ -320,7 +305,7 @@ final class SetupHelper: ObservableObject {
     /// total bytes-done across both models. ETA is dropped if the rate sampler
     /// hasn't accumulated enough data yet (first ~1s of a download).
     private func downloadLabel(globalDone: Int64) -> String {
-        let total = Self.totalApproxBytes
+        let total = totalApproxBytes
         guard total > 0 else { return "Downloading…" }
         let clampedDone = min(globalDone, total)
         let pct = Int(Double(clampedDone) / Double(total) * 100)
